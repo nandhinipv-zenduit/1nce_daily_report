@@ -1,4 +1,5 @@
 import os
+import re
 import csv
 import json
 import time
@@ -75,8 +76,34 @@ ONE_NCE = {
     "password": os.getenv("ONCE_PASSWORD", ""),
 }
 PAGE_SIZE = 100
-MAX_RPS = 15
-CONCURRENT_REQUESTS = 15
+# 1NCE's default limit is 10 requests per second. 15 produced a steady stream
+# of HTTP 429 retries in every run.
+MAX_RPS = 10
+CONCURRENT_REQUESTS = 10
+
+# 1NCE retires Management API v1 at the end of 2026. The SIM list and quota
+# calls can be moved by setting ONE_NCE_API_VERSION=v2. The usage call is NOT
+# covered by that switch alone: 1NCE's migration guide lists it as changed in
+# v2, so test it against v2 before relying on it.
+ONE_NCE_API = (os.getenv("ONE_NCE_API_VERSION") or "").strip() or "v1"
+
+# If more than this share of SIMs returns no usage, or the Zoho device/account
+# lookups come back empty, the run is marked FAILED instead of green. Since
+# 10 Dec 2026 every usage call had been failing with HTTP 400 while the run
+# still reported success.
+MAX_USAGE_FAILED_SHARE = 0.05
+
+
+def _iccid_key(value):
+    """Key used to match a carrier ICCID to the SIM stored in Zenduit Devices.
+    The same SIM is written two ways: 19 digits (as 1NCE reports it) or 20
+    digits with the check digit on the end (as it is often typed into
+    Zenduit), sometimes with a trailing 'F'. Comparing the first 19 digits
+    matches both. Same rule as the overconsumption reports."""
+    digits = re.sub(r"\D", "", "" if value is None else str(value))
+    if len(digits) >= 19:
+        return digits[:19]
+    return digits or None
 
 # Retry policy for 1NCE calls. Run #78 died with a single
 # "502 Bad Gateway" on /v1/sims?page=3 — a transient upstream blip that
@@ -220,7 +247,7 @@ async def fetch_all_sims(token):
             # inventory would be worse than a red run.
             status, batch = await _nce_request(
                 session, "GET",
-                f"{ONE_NCE['url']}/management-api/v1/sims",
+                f"{ONE_NCE['url']}/management-api/{ONE_NCE_API}/sims",
                 label=f"/v1/sims page={page}",
                 headers=headers,
                 params={"page": page, "pageSize": PAGE_SIZE},
@@ -298,13 +325,15 @@ async def fetch_sim_row(session, limiter, sem, token, iccid, day):
                 return None, f"exception:{type(e).__name__}"
 
     usage_payload, usage_code = await _get(
-        f"{ONE_NCE['url']}/management-api/v1/sims/{iccid}/usage",
+        f"{ONE_NCE['url']}/management-api/{ONE_NCE_API}/sims/{iccid}/usage",
+        # 1NCE accepts dates only (YYYY-MM-DD). A time part returns HTTP 400,
+        # which is what blanked the usage of every SIM from 10 Dec 2026.
         params={
-            "start_dt": day.strftime("%Y-%m-%dT00:00:00Z"),
-            "end_dt": day.strftime("%Y-%m-%dT23:59:59Z"),
+            "start_dt": day.strftime("%Y-%m-%d"),
+            "end_dt": day.strftime("%Y-%m-%d"),
         },
     )
-    quota_payload, quota_code = await _get(f"{ONE_NCE['url']}/management-api/v1/sims/{iccid}/quota/data")
+    quota_payload, quota_code = await _get(f"{ONE_NCE['url']}/management-api/{ONE_NCE_API}/sims/{iccid}/quota/data")
     plan_mb, remaining_mb, quota_expiry = parse_quota(quota_payload)
     return {
         "ICCID": iccid,
@@ -322,11 +351,13 @@ async def fetch_all_sim_data(token, iccids, day):
     limiter = AsyncLimiter(MAX_RPS, 1)
     sem = Semaphore(CONCURRENT_REQUESTS)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        tasks = [fetch_sim_row(session, limiter, sem, token, iccid, day) for iccid in iccids]
+        tasks = [fetch_sim_row(session, limiter, sem, token, iccid, day) for iccid in iccids if iccid]
         results = []
         for f in tqdm_asyncio.as_completed(tasks, total=len(tasks), desc="Fetching 1NCE usage+plan"):
             results.append(await f)
-        return pd.DataFrame(results)
+        return pd.DataFrame(results, columns=["ICCID", "1NCE_MB_Usage", "Usage_Fetch_Error",
+                                              "OneNCE_Plan_MB", "OneNCE_Remaining_MB",
+                                              "OneNCE_Quota_Expiry"])
 
 
 # ==========================================================
@@ -514,7 +545,7 @@ def _parse_zoho_export(text):
     return list(csv.DictReader(text.splitlines()))
 
 
-def fetch_analytics_view(token, view_id, label, retries=2, timeout_seconds=ZOHO_ANALYTICS_EXPORT_TIMEOUT_SECONDS):
+def fetch_analytics_view(token, view_id, label, retries=3, timeout_seconds=ZOHO_ANALYTICS_EXPORT_TIMEOUT_SECONDS):
     """
     Runs a Zoho Analytics bulk export job and returns the parsed rows as a
     list of dicts (empty list on failure).
@@ -537,12 +568,16 @@ def fetch_analytics_view(token, view_id, label, retries=2, timeout_seconds=ZOHO_
         except Exception as e:
             last_err = e
             print(f"⚠️ Zoho Analytics export for '{label}' failed on attempt {attempt}/{retries}: {e}")
+            if attempt < retries:
+                time.sleep(20 * attempt)
     print(f"⚠️ Zoho Analytics export for '{label}' failed after {retries} attempt(s) — "
           f"giving up. Last error: {last_err}")
     return []
 
 
-_ZENDUIT_DEVICE_COLUMNS = ["ICCID", "AccountId", "Device_Serial", "Zenduit_Data_Plan",
+# ICCID_KEY is only used to match SIMs (see _iccid_key) and is dropped before
+# the upload, so the Zoho table keeps exactly the columns it had.
+_ZENDUIT_DEVICE_COLUMNS = ["ICCID_KEY", "AccountId", "Device_Serial", "Zenduit_Data_Plan",
                            "CompanyName", "Zenduit_Usage_MB", "Zenduit_BillingStatus"]
 
 
@@ -613,18 +648,22 @@ def fetch_zenduit_devices_analytics(token):
         df[col_map["Zenduit_BillingStatus"]] if col_map["Zenduit_BillingStatus"] else None
     )
 
-    total_rows, unique_iccids = len(out), out["ICCID"].nunique()
-    if total_rows != unique_iccids:
-        print(f"ℹ️ Zenduit Devices (analytics) has {total_rows} rows for only "
-              f"{unique_iccids} unique ICCIDs — keeping the highest-Zenduit_Data_Plan "
-              f"row per ICCID (same tie-break the other scripts use). If that's wrong "
-              f"for this view (e.g. it's usage history, not one row per device), tell "
-              f"me and I'll change the tie-break/aggregation.")
+    # Match on the 19-digit key, and where one SIM sits on several device
+    # rows prefer an Active device, then the highest data plan.
+    out["ICCID_KEY"] = out["ICCID"].map(_iccid_key)
+    out = out[out["ICCID_KEY"].notna()].drop(columns=["ICCID"])
+    total_rows, unique_sims = len(out), out["ICCID_KEY"].nunique()
+    if total_rows != unique_sims:
+        print(f"ℹ️ Zenduit Devices (analytics) has {total_rows} rows with a SIM for only "
+              f"{unique_sims} unique SIMs — keeping an Active device first, then the "
+              f"highest Zenduit_Data_Plan.")
+    out["_active"] = out["Zenduit_BillingStatus"].astype(str).str.strip().str.lower().eq("active")
     out = (
-        out.sort_values("Zenduit_Data_Plan", ascending=False)
-           .drop_duplicates(subset=["ICCID"], keep="first")
+        out.sort_values(["_active", "Zenduit_Data_Plan"], ascending=False)
+           .drop_duplicates(subset=["ICCID_KEY"], keep="first")
+           .drop(columns=["_active"])
     )
-    return out
+    return out[_ZENDUIT_DEVICE_COLUMNS]
 
 
 def fetch_account_name_lookup(token):
@@ -871,6 +910,7 @@ def _print_run_summary(df_base, df_no_customer_in_zenduone):
     unmapped_iccid_count = df_no_customer_in_zenduone.shape[0]
     print(f"📊 ICCIDs without a matching row in the Zenduit Devices (analytics) view: {unmapped_iccid_count}")
     fail_count = int(df_base["Usage_Fetch_Error"].notna().sum())
+    print(f"📊 Total 1NCE usage: {pd.to_numeric(df_base['1NCE_MB_Usage'], errors='coerce').sum():,.2f} MB")
     if fail_count:
         print(f"⚠️ {fail_count} SIM(s) failed to return 1NCE usage — see Usage_Fetch_Error column (not counted as 0)")
     print(df_base["SIM_Status"].value_counts(dropna=False))
@@ -920,7 +960,12 @@ async def main():
     # Step 1: 1NCE (ICCID) <-> Zoho Analytics "Zenduit Devices" view, which
     # supplies AccountId, Device_Serial, Zenduit_Data_Plan, CompanyName, and
     # Zenduit_Usage_MB / Zenduit_BillingStatus in one merge.
-    df_base = df_base.merge(df_z_devices, on="ICCID", how="left")
+    # Matched on the first 19 digits of the ICCID (see _iccid_key).
+    df_base["ICCID_KEY"] = df_base["ICCID"].map(_iccid_key)
+    df_base = df_base.merge(df_z_devices, on="ICCID_KEY", how="left")
+    device_keys = set(df_z_devices["ICCID_KEY"].dropna())
+    matched = df_base["ICCID_KEY"].isin(device_keys)
+    print(f"✅ SIMs matched to a Zenduit device: {int(matched.sum())} of {len(df_base)}")
     df_base["Zenduit_Usage_MB"] = _numeric_fillna(df_base["Zenduit_Usage_MB"])
 
     # Step 2: now that AccountId is filled in, look up the Account Name
@@ -929,14 +974,33 @@ async def main():
     print(f"✅ Account Name lookup merged: "
           f"{df_base['Analytics_Customer_Name'].notna().sum()} / {len(df_base)} SIMs matched")
 
-    df_base["1NCE_MB_Usage"] = _numeric_fillna(df_base["1NCE_MB_Usage"])
+    # A SIM whose usage call failed keeps a BLANK usage, not 0, so a failure
+    # can never be read as "used nothing". Usage_Fetch_Error says why.
+    usage_failed = df_base["Usage_Fetch_Error"].notna() | df_base["1NCE_MB_Usage"].isna()
+    df_base["1NCE_MB_Usage"] = pd.to_numeric(df_base["1NCE_MB_Usage"], errors="coerce")
+    df_base.loc[usage_failed & df_base["Usage_Fetch_Error"].isna(), "Usage_Fetch_Error"] = "no usage returned"
     df_base["Zenduit_Data_Plan"] = _numeric_fillna(df_base["Zenduit_Data_Plan"])
 
-    device_iccids = set(df_z_devices["ICCID"].dropna().astype(str).str.strip())
-    df_no_customer_in_zenduone = df_base[
-        df_base["ICCID"].notna() &
-        ~df_base["ICCID"].astype(str).str.strip().isin(device_iccids)
-        ]
+    matched = df_base["ICCID_KEY"].isin(device_keys)
+    df_no_customer_in_zenduone = df_base[df_base["ICCID"].notna() & ~matched]
+    df_base = df_base.drop(columns=["ICCID_KEY"])
+    df_no_customer_in_zenduone = df_no_customer_in_zenduone.drop(columns=["ICCID_KEY"])
+
+    # Stop BEFORE the upload when a Zoho lookup came back empty: the upload
+    # replaces the whole table, so going ahead would wipe every customer and
+    # device name that yesterday's good run stored (this happened on
+    # 23 Nov and 23 Dec 2026 while the run still showed green).
+    lookup_problems = []
+    if df_z_devices.empty:
+        lookup_problems.append("Zenduit Devices")
+    if df_account_name_lookup.empty:
+        lookup_problems.append("Accounts")
+    if lookup_problems:
+        _print_run_summary(df_base, df_no_customer_in_zenduone)
+        raise RuntimeError(
+            f"Zoho Analytics lookup returned no rows for: {', '.join(lookup_problems)}. "
+            f"Table '{ZOHO_TARGET_TABLE_NAME}' was NOT replaced, so yesterday's data is still there."
+        )
 
     # ===== PUSH THE COMBINED TABLE INTO ZOHO ANALYTICS =====
     # Zoho is now the ONLY output (no Excel), which changes the failure
@@ -954,6 +1018,17 @@ async def main():
         print(f"❌ Zoho Analytics upload FAILED: {e}")
         raise
     _print_run_summary(df_base, df_no_customer_in_zenduone)
+
+    # The table is loaded either way (the SIM list and device mapping are
+    # still valid), but a run where usage is largely missing must not be green.
+    failed_share = float(usage_failed.mean()) if len(df_base) else 0.0
+    if failed_share > MAX_USAGE_FAILED_SHARE:
+        top = df_base.loc[usage_failed, "Usage_Fetch_Error"].astype(str).value_counts().head(3).to_dict()
+        raise RuntimeError(
+            f"1NCE usage failed for {int(usage_failed.sum())} of {len(df_base)} SIMs "
+            f"({failed_share:.0%}); most common errors: {top}. The table was loaded with "
+            f"those usage values left blank."
+        )
 
 
 if __name__ == "__main__":
