@@ -12,7 +12,6 @@ from urllib.parse import quote
 from aiohttp import ClientTimeout, TCPConnector
 from aiolimiter import AsyncLimiter
 from asyncio import Semaphore
-from tqdm.asyncio import tqdm_asyncio
 
 # ==========================================================
 # WHAT THIS IS
@@ -76,10 +75,15 @@ ONE_NCE = {
     "password": os.getenv("ONCE_PASSWORD", ""),
 }
 PAGE_SIZE = 100
-# 1NCE's default limit is 10 requests per second. 15 produced a steady stream
-# of HTTP 429 retries in every run.
-MAX_RPS = 10
-CONCURRENT_REQUESTS = 10
+# 15 requests per second is the measured sweet spot: the 23 Dec 2026 run made
+# about 21,800 calls and got only 20 rate-limit (429) replies, every one of
+# which succeeded on its first retry. Dropping to 10 added ~12 minutes to the
+# run for no benefit, so it is back at 15. Each SIM needs two calls (usage +
+# quota), so the run takes roughly 25 minutes; that is set by 1NCE's rate
+# limit, not by this script.
+MAX_RPS = 15
+CONCURRENT_REQUESTS = 15
+PROGRESS_EVERY_SECONDS = 30
 
 # 1NCE retires Management API v1 at the end of 2026. The SIM list and quota
 # calls can be moved by setting ONE_NCE_API_VERSION=v2. The usage call is NOT
@@ -305,7 +309,7 @@ def parse_usage(payload):
     return round(total, 2)
 
 
-async def fetch_sim_row(session, limiter, sem, token, iccid, day):
+async def fetch_sim_row(session, limiter, sem, token, iccid, day, progress=None):
     headers = {"Authorization": f"Bearer {token}"}
 
     async def _get(url, params=None):
@@ -323,6 +327,9 @@ async def fetch_sim_row(session, limiter, sem, token, iccid, day):
                 return payload, 200
             except Exception as e:
                 return None, f"exception:{type(e).__name__}"
+            finally:
+                if progress is not None:
+                    progress["calls"] += 1
 
     usage_payload, usage_code = await _get(
         f"{ONE_NCE['url']}/management-api/{ONE_NCE_API}/sims/{iccid}/usage",
@@ -346,18 +353,47 @@ async def fetch_sim_row(session, limiter, sem, token, iccid, day):
 
 
 async def fetch_all_sim_data(token, iccids, day):
+    iccids = [i for i in iccids if i]
     timeout = ClientTimeout(sock_connect=20, sock_read=60)
     connector = TCPConnector(limit=CONCURRENT_REQUESTS)
     limiter = AsyncLimiter(MAX_RPS, 1)
     sem = Semaphore(CONCURRENT_REQUESTS)
+    columns = ["ICCID", "1NCE_MB_Usage", "Usage_Fetch_Error",
+               "OneNCE_Plan_MB", "OneNCE_Remaining_MB", "OneNCE_Quota_Expiry"]
+
+    # Progress is counted in API CALLS and printed as ordinary log lines.
+    # The old progress bar counted finished SIMs, and a SIM only finishes
+    # after its second call - and every SIM's first call is queued ahead of
+    # the second ones - so the bar sat at 0% for the first half of the run
+    # and looked frozen. GitHub's live log also only shows completed lines,
+    # which a self-redrawing bar never produces.
+    total_calls = 2 * len(iccids)
+    progress = {"calls": 0}
+    started = time.time()
+
+    async def _report():
+        while True:
+            await asyncio.sleep(PROGRESS_EVERY_SECONDS)
+            done = progress["calls"]
+            elapsed = time.time() - started
+            rate = done / elapsed if elapsed else 0
+            left = (total_calls - done) / rate / 60 if rate else float("nan")
+            print(f"  1NCE progress: {done:,} of {total_calls:,} calls "
+                  f"({done / total_calls:.0%}) | {elapsed / 60:.1f} min elapsed, "
+                  f"about {left:.0f} min left | {rate:.1f} calls/s", flush=True)
+
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        tasks = [fetch_sim_row(session, limiter, sem, token, iccid, day) for iccid in iccids if iccid]
-        results = []
-        for f in tqdm_asyncio.as_completed(tasks, total=len(tasks), desc="Fetching 1NCE usage+plan"):
-            results.append(await f)
-        return pd.DataFrame(results, columns=["ICCID", "1NCE_MB_Usage", "Usage_Fetch_Error",
-                                              "OneNCE_Plan_MB", "OneNCE_Remaining_MB",
-                                              "OneNCE_Quota_Expiry"])
+        reporter = asyncio.create_task(_report())
+        try:
+            results = await asyncio.gather(*[
+                fetch_sim_row(session, limiter, sem, token, iccid, day, progress)
+                for iccid in iccids
+            ])
+        finally:
+            reporter.cancel()
+    print(f"  1NCE fetch finished: {progress['calls']:,} calls in "
+          f"{(time.time() - started) / 60:.1f} min", flush=True)
+    return pd.DataFrame(results, columns=columns)
 
 
 # ==========================================================
