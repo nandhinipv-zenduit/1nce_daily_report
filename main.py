@@ -61,20 +61,86 @@ from asyncio import Semaphore
 # no_customer_in_zenduone / account_usage_summary) — is unchanged from what
 # was pasted; only the three items above (credentials, output destination,
 # org-id handling) were touched.
+#
+# MULTIPLE 1NCE ACCOUNTS: 1NCE gives each account its own Management API
+# login, and the UAE customers sit on a separate account. The script now
+# loops over ONE_NCE_ACCOUNTS (Main + UAE), pulls the SIM list from each and
+# loads them into the SAME Zoho table, with a OneNCE_Account column saying
+# which login each SIM came from. UAE credentials come from
+# ONCE_UAE_USERNAME / ONCE_UAE_PASSWORD.
 # ==========================================================
 # ==========================================================
 # CONFIG
 # ==========================================================
-ONE_NCE = {
-    "url": os.getenv("ONCE_BASE_URL", "https://api.1nce.com"),
-    # Credentials come from environment variables so that NOTHING SECRET is
-    # ever stored in this file - important because this repo is public.
-    # Set ONCE_USERNAME / ONCE_PASSWORD locally (PyCharm run config or your
-    # shell) and as GitHub Actions repository secrets for the scheduled run.
-    "username": os.getenv("ONCE_USERNAME", ""),
-    "password": os.getenv("ONCE_PASSWORD", ""),
-}
+def _env(name, default=""):
+    # Blank/whitespace counts as unset: GitHub Actions sets a variable to an
+    # EMPTY STRING when the secret behind it doesn't exist.
+    return (os.getenv(name) or "").strip() or default
+
+
+_ONCE_BASE_URL = _env("ONCE_BASE_URL", "https://api.1nce.com")
+
+# One entry per 1NCE login. Credentials come from environment variables so
+# that NOTHING SECRET is ever stored in this file - important because this
+# repo is public. Set them locally (PyCharm run config or your shell) and as
+# GitHub Actions repository secrets for the scheduled run - and remember the
+# workflow's `env:` block has to pass each secret through, or the script sees
+# an empty value.
+#   Main: ONCE_USERNAME      / ONCE_PASSWORD        (required)
+#   UAE:  ONCE_UAE_USERNAME  / ONCE_UAE_PASSWORD    (optional ONCE_UAE_BASE_URL)
+# "required": False means the account is SKIPPED, with a warning, while both
+# of its variables are unset - so this file can be merged before the UAE
+# secrets exist. Once they are set, a UAE login failure fails the run like a
+# Main one does. To add another account later, add another entry here.
+ONE_NCE_ACCOUNTS = [
+    {
+        "name": "Main",
+        "required": True,
+        "url": _ONCE_BASE_URL,
+        "env": ("ONCE_USERNAME", "ONCE_PASSWORD"),
+        "username": os.getenv("ONCE_USERNAME", ""),
+        "password": os.getenv("ONCE_PASSWORD", ""),
+    },
+    {
+        "name": "UAE",
+        "required": False,
+        "url": _env("ONCE_UAE_BASE_URL", _ONCE_BASE_URL),
+        "env": ("ONCE_UAE_USERNAME", "ONCE_UAE_PASSWORD"),
+        "username": _env("ONCE_UAE_USERNAME"),
+        "password": _env("ONCE_UAE_PASSWORD"),
+    },
+]
+# Column in the Zoho table that says which 1NCE login a SIM came from.
+ACCOUNT_COLUMN = "OneNCE_Account"
+
+
+def _active_1nce_accounts():
+    """Accounts to pull this run. Raises when a required account has no
+    credentials, or when an account has only one of its two variables set."""
+    active = []
+    for acct in ONE_NCE_ACCOUNTS:
+        user_var, pass_var = acct["env"]
+        has_user, has_pass = bool(acct["username"]), bool(acct["password"])
+        if has_user and has_pass:
+            active.append(acct)
+        elif has_user != has_pass:
+            raise RuntimeError(
+                f"1NCE {acct['name']} account: only one of {user_var}/{pass_var} is set. "
+                f"Set both (the Management API client id + client secret)."
+            )
+        elif acct["required"]:
+            raise RuntimeError(
+                f"{user_var}/{pass_var} are not set. Fill these in as environment "
+                f"variables (your 1NCE Management API client id + client secret)."
+            )
+        else:
+            print(f"\u26a0\ufe0f 1NCE {acct['name']} account SKIPPED: {user_var}/{pass_var} are not "
+                  f"set, so its SIMs are NOT in today's table. In GitHub Actions, add the "
+                  f"secrets AND pass them in the workflow's env: block.")
+    return active
 PAGE_SIZE = 100
+# The rate limit below is shared by ALL accounts (one limiter for the whole
+# run), so adding an account adds calls but never raises the request rate.
 # 15 requests per second is the measured sweet spot: the 23 Dec 2026 run made
 # about 21,800 calls and got only 20 rate-limit (429) replies, every one of
 # which succeeded on its first retry. Dropping to 10 added ~12 minutes to the
@@ -210,20 +276,21 @@ def _numeric_fillna(series, fill=0):
 # ==========================================================
 # AUTH
 # ==========================================================
-async def get_1nce_token():
+async def get_1nce_token(account):
+    user_var, pass_var = account["env"]
     async with aiohttp.ClientSession() as session:
         status, data = await _nce_request(
             session, "POST",
-            f"{ONE_NCE['url']}/management-api/oauth/token",
-            label="oauth/token",
+            f"{account['url']}/management-api/oauth/token",
+            label=f"[{account['name']}] oauth/token",
             data={"grant_type": "client_credentials"},
-            headers={"Authorization": _basic_auth_header(ONE_NCE["username"], ONE_NCE["password"])},
+            headers={"Authorization": _basic_auth_header(account["username"], account["password"])},
             timeout=ClientTimeout(total=30),
         )
         if status != 200 or not isinstance(data, dict) or "access_token" not in data:
             raise RuntimeError(
-                f"1NCE token request failed: HTTP {status} {data!r}. "
-                f"401/403 here means ONCE_USERNAME/ONCE_PASSWORD are wrong or rotated."
+                f"1NCE {account['name']} token request failed: HTTP {status} {data!r}. "
+                f"401/403 here means {user_var}/{pass_var} are wrong or rotated."
             )
         return data["access_token"]
 
@@ -239,7 +306,8 @@ def parse_status(payload):
     return None
 
 
-async def fetch_all_sims(token):
+async def fetch_all_sims(account, token):
+    name = account["name"]
     headers = {"Authorization": f"Bearer {token}"}
     page = 1
     rows = []
@@ -251,16 +319,16 @@ async def fetch_all_sims(token):
             # inventory would be worse than a red run.
             status, batch = await _nce_request(
                 session, "GET",
-                f"{ONE_NCE['url']}/management-api/{ONE_NCE_API}/sims",
-                label=f"/v1/sims page={page}",
+                f"{account['url']}/management-api/{ONE_NCE_API}/sims",
+                label=f"[{name}] /{ONE_NCE_API}/sims page={page}",
                 headers=headers,
                 params={"page": page, "pageSize": PAGE_SIZE},
                 timeout=ClientTimeout(total=30),
             )
             if status != 200:
-                raise RuntimeError(f"1NCE /v1/sims page={page} returned HTTP {status}: {batch!r}")
+                raise RuntimeError(f"1NCE [{name}] /sims page={page} returned HTTP {status}: {batch!r}")
             if not isinstance(batch, list):
-                raise RuntimeError(f"1NCE /v1/sims page={page} returned unexpected payload: {batch!r}")
+                raise RuntimeError(f"1NCE [{name}] /sims page={page} returned unexpected payload: {batch!r}")
             if not batch:
                 break
             rows.extend(batch)
@@ -269,7 +337,7 @@ async def fetch_all_sims(token):
             page += 1
 
     if rows:
-        print(f"--- Sample fields available directly from /v1/sims (record 1 of {len(rows)}) ---")
+        print(f"--- [{name}] Sample fields available directly from /sims (record 1 of {len(rows)}) ---")
         print(rows[0])
         print("-" * 60)
 
@@ -309,7 +377,7 @@ def parse_usage(payload):
     return round(total, 2)
 
 
-async def fetch_sim_row(session, limiter, sem, token, iccid, day, progress=None):
+async def fetch_sim_row(session, limiter, sem, base_url, token, iccid, day, progress=None):
     headers = {"Authorization": f"Bearer {token}"}
 
     async def _get(url, params=None):
@@ -332,7 +400,7 @@ async def fetch_sim_row(session, limiter, sem, token, iccid, day, progress=None)
                     progress["calls"] += 1
 
     usage_payload, usage_code = await _get(
-        f"{ONE_NCE['url']}/management-api/{ONE_NCE_API}/sims/{iccid}/usage",
+        f"{base_url}/management-api/{ONE_NCE_API}/sims/{iccid}/usage",
         # 1NCE accepts dates only (YYYY-MM-DD). A time part returns HTTP 400,
         # which is what blanked the usage of every SIM from 10 Dec 2026.
         params={
@@ -340,7 +408,7 @@ async def fetch_sim_row(session, limiter, sem, token, iccid, day, progress=None)
             "end_dt": day.strftime("%Y-%m-%d"),
         },
     )
-    quota_payload, quota_code = await _get(f"{ONE_NCE['url']}/management-api/{ONE_NCE_API}/sims/{iccid}/quota/data")
+    quota_payload, quota_code = await _get(f"{base_url}/management-api/{ONE_NCE_API}/sims/{iccid}/quota/data")
     plan_mb, remaining_mb, quota_expiry = parse_quota(quota_payload)
     return {
         "ICCID": iccid,
@@ -352,8 +420,11 @@ async def fetch_sim_row(session, limiter, sem, token, iccid, day, progress=None)
     }
 
 
-async def fetch_all_sim_data(token, iccids, day):
-    iccids = [i for i in iccids if i]
+async def fetch_all_sim_data(targets, day):
+    """`targets` is a list of (base_url, token, iccid) - each SIM is fetched
+    with the login of the account it belongs to. One limiter and one
+    semaphore cover every account."""
+    targets = [t for t in targets if t[2]]
     timeout = ClientTimeout(sock_connect=20, sock_read=60)
     connector = TCPConnector(limit=CONCURRENT_REQUESTS)
     limiter = AsyncLimiter(MAX_RPS, 1)
@@ -367,7 +438,7 @@ async def fetch_all_sim_data(token, iccids, day):
     # the second ones - so the bar sat at 0% for the first half of the run
     # and looked frozen. GitHub's live log also only shows completed lines,
     # which a self-redrawing bar never produces.
-    total_calls = 2 * len(iccids)
+    total_calls = 2 * len(targets)
     progress = {"calls": 0}
     started = time.time()
 
@@ -386,8 +457,8 @@ async def fetch_all_sim_data(token, iccids, day):
         reporter = asyncio.create_task(_report())
         try:
             results = await asyncio.gather(*[
-                fetch_sim_row(session, limiter, sem, token, iccid, day, progress)
-                for iccid in iccids
+                fetch_sim_row(session, limiter, sem, base_url, token, iccid, day, progress)
+                for base_url, token, iccid in targets
             ])
         finally:
             reporter.cancel()
@@ -557,7 +628,7 @@ def _zoho_download(token, url):
     resp = requests.get(url, headers={**_zoho_headers(token), "Accept-Encoding": "identity"}, timeout=180)
     resp.raise_for_status()
     text = resp.text
-    return text[1:] if text and text[0] == "﻿" else text
+    return text[1:] if text and text[0] == "\ufeff" else text
 
 
 def _flatten(obj, parent="", out=None):
@@ -950,21 +1021,42 @@ def _print_run_summary(df_base, df_no_customer_in_zenduone):
     if fail_count:
         print(f"⚠️ {fail_count} SIM(s) failed to return 1NCE usage — see Usage_Fetch_Error column (not counted as 0)")
     print(df_base["SIM_Status"].value_counts(dropna=False))
+    print(df_base[ACCOUNT_COLUMN].value_counts(dropna=False))
 
 
 async def main():
-    if not ONE_NCE["username"] or not ONE_NCE["password"]:
-        raise RuntimeError(
-            "ONCE_USERNAME/ONCE_PASSWORD are not set. Fill these in as environment "
-            "variables (your 1NCE Management API client id + client secret)."
-        )
+    accounts = _active_1nce_accounts()
 
-    print("🔹 Getting 1NCE token...")
-    nce_token = await get_1nce_token()
+    # One token + one SIM list per account. Any account that is configured
+    # but fails here stops the run: the Zoho table is replaced wholesale, so
+    # loading it without one account's SIMs would silently drop them.
+    tokens, frames = {}, []
+    for acct in accounts:
+        name = acct["name"]
+        print(f"🔹 [{name}] Getting 1NCE token...")
+        tokens[name] = await get_1nce_token(acct)
+        print(f"🔹 [{name}] Fetching all SIMs...")
+        df_acct = await fetch_all_sims(acct, tokens[name])
+        df_acct[ACCOUNT_COLUMN] = name
+        print(f"✅ [{name}] SIMs fetched: {len(df_acct)}")
+        if df_acct.empty:
+            print(f"⚠️ [{name}] 1NCE returned no SIMs for this account.")
+        frames.append(df_acct)
+    df_base = pd.concat(frames, ignore_index=True)
 
-    print("🔹 Fetching all SIMs...")
-    df_base = await fetch_all_sims(nce_token)
-    print(f"✅ Total SIMs fetched: {len(df_base)}")
+    # A SIM should only ever sit on one account. If one shows up on two, keep
+    # the first (accounts are in ONE_NCE_ACCOUNTS order) so the merges below
+    # can't double its rows.
+    dup = df_base["ICCID"].notna() & df_base.duplicated(subset=["ICCID"], keep="first")
+    if dup.any():
+        print(f"⚠️ {int(dup.sum())} ICCID(s) appear on more than one 1NCE account - keeping "
+              f"the first: {df_base.loc[dup, 'ICCID'].head(10).tolist()}")
+        df_base = df_base[~dup].reset_index(drop=True)
+    print(f"✅ Total SIMs fetched: {len(df_base)} across {len(accounts)} account(s)")
+
+    urls = {a["name"]: a["url"] for a in accounts}
+    targets = [(urls[a], tokens[a], i)
+               for a, i in zip(df_base[ACCOUNT_COLUMN], df_base["ICCID"]) if i]
 
     today = datetime.now(timezone.utc).date()
     day = today - timedelta(days=1)
@@ -986,7 +1078,7 @@ async def main():
 
     print("🔹 Fetching 1NCE usage+plan, and Zoho Analytics device/account data, concurrently...")
     df_sim_data, (df_z_devices, df_account_name_lookup) = await asyncio.gather(
-        fetch_all_sim_data(nce_token, df_base["ICCID"].tolist(), day),
+        fetch_all_sim_data(targets, day),
         asyncio.to_thread(zoho_analytics_chain),
     )
 
