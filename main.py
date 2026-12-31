@@ -360,10 +360,25 @@ async def fetch_all_sims(account, token):
 # ==========================================================
 # 1NCE - usage (single day) + plan/quota, combined per SIM.
 # ==========================================================
+def _first_present(payload, *keys):
+    for k in keys:
+        if payload.get(k) is not None:
+            return payload[k]
+    return None
+
+
 def parse_quota(payload):
+    # 1NCE names these fields total_volume / expiry_date (snake_case). The
+    # script used to read only totalVolume / expiryDate, which left
+    # OneNCE_Plan_MB and OneNCE_Quota_Expiry blank for every SIM. Both
+    # spellings are accepted so a change on 1NCE's side can't blank them again.
     if not isinstance(payload, dict):
         return None, None, None
-    return payload.get("totalVolume"), payload.get("volume"), payload.get("expiryDate")
+    return (
+        _first_present(payload, "total_volume", "totalVolume"),
+        _first_present(payload, "volume"),
+        _first_present(payload, "expiry_date", "expiryDate"),
+    )
 
 
 def parse_usage(payload):
