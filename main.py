@@ -151,11 +151,11 @@ MAX_RPS = 15
 CONCURRENT_REQUESTS = 15
 PROGRESS_EVERY_SECONDS = 30
 
-# 1NCE retires Management API v1 at the end of 2026. The SIM list and quota
-# calls can be moved by setting ONE_NCE_API_VERSION=v2. The usage call is NOT
-# covered by that switch alone: 1NCE's migration guide lists it as changed in
-# v2, so test it against v2 before relying on it.
-ONE_NCE_API = (os.getenv("ONE_NCE_API_VERSION") or "").strip() or "v1"
+# 1NCE retires Management API v1 at the end of 2026, so every account (Main
+# and UAE) now calls v2. v2 keeps the same three calls this script makes -
+# /sims, /sims/{iccid}/usage and /sims/{iccid}/quota/data - with the same
+# parameters. Set ONE_NCE_API_VERSION=v1 to go back while v1 still answers.
+ONE_NCE_API = (os.getenv("ONE_NCE_API_VERSION") or "").strip() or "v2"
 
 # If more than this share of SIMs returns no usage, or the Zoho device/account
 # lookups come back empty, the run is marked FAILED instead of green. Since
