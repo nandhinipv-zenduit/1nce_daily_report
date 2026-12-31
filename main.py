@@ -276,23 +276,61 @@ def _numeric_fillna(series, fill=0):
 # ==========================================================
 # AUTH
 # ==========================================================
+def _credential_shape(value):
+    """Describes a credential WITHOUT revealing it, to explain a rejected login."""
+    v = value or ""
+    notes = []
+    if "@" in v:
+        notes.append("contains @ (looks like an email / portal login)")
+    if v.startswith("eyJ") or v.count(".") == 2:
+        notes.append("looks like an access token, not a client id or secret")
+    if v.lower().startswith(("bearer ", "basic ")):
+        notes.append("starts with Bearer/Basic")
+    if any(c.isspace() for c in v):
+        notes.append("has a space or line break inside it")
+    if v[:1] in ('"', "'") or v[-1:] in ('"', "'"):
+        notes.append("is wrapped in quote marks")
+    if ":" in v:
+        notes.append("contains a colon")
+    if len(v) < 8:
+        notes.append("is shorter than 8 characters")
+    return "; ".join(notes) or "nothing unusual"
+
+
 async def get_1nce_token(account):
     user_var, pass_var = account["env"]
+    url = f"{account['url']}/management-api/oauth/token"
+    headers = {"Authorization": _basic_auth_header(account["username"], account["password"])}
+    # 1NCE's v2 documentation shows the grant type as a JSON body; the older
+    # API users have always worked with a form body. Try the form first and
+    # fall back to JSON, so both kinds of credential are covered.
+    bodies = [
+        ("form body", {"data": {"grant_type": "client_credentials"}}),
+        ("JSON body", {"json": {"grant_type": "client_credentials"}}),
+    ]
+    results = []
     async with aiohttp.ClientSession() as session:
-        status, data = await _nce_request(
-            session, "POST",
-            f"{account['url']}/management-api/oauth/token",
-            label=f"[{account['name']}] oauth/token",
-            data={"grant_type": "client_credentials"},
-            headers={"Authorization": _basic_auth_header(account["username"], account["password"])},
-            timeout=ClientTimeout(total=30),
-        )
-        if status != 200 or not isinstance(data, dict) or "access_token" not in data:
-            raise RuntimeError(
-                f"1NCE {account['name']} token request failed: HTTP {status} {data!r}. "
-                f"401/403 here means {user_var}/{pass_var} are wrong or rotated."
+        for body_label, body in bodies:
+            status, data = await _nce_request(
+                session, "POST", url,
+                label=f"[{account['name']}] oauth/token",
+                headers=headers,
+                timeout=ClientTimeout(total=30),
+                **body,
             )
-        return data["access_token"]
+            if status == 200 and isinstance(data, dict) and "access_token" in data:
+                if results:
+                    print(f"  [{account['name']}] token accepted with {body_label}")
+                return data["access_token"]
+            results.append(f"{body_label}: HTTP {status} {data!r}")
+    print(f"  [{account['name']}] {user_var} check: {_credential_shape(account['username'])}")
+    print(f"  [{account['name']}] {pass_var} check: {_credential_shape(account['password'])}")
+    if account["username"] == account["password"]:
+        print(f"  [{account['name']}] {user_var} and {pass_var} hold the SAME value")
+    raise RuntimeError(
+        f"1NCE {account['name']} token request failed: {' | '.join(results)}. "
+        f"1NCE rejected the {user_var}/{pass_var} pair."
+    )
 
 
 # ==========================================================
