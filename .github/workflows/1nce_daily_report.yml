@@ -47,6 +47,10 @@ jobs:
           # --- 1NCE Management API client credentials ---
           ONCE_USERNAME: ${{ secrets.ONCE_USERNAME }}
           ONCE_PASSWORD: ${{ secrets.ONCE_PASSWORD }}
+          # Second 1NCE login (UAE customers). main.py skips this account when
+          # these two are empty, so they must be passed through here.
+          ONCE_UAE_USERNAME: ${{ secrets.ONCE_UAE_USERNAME }}
+          ONCE_UAE_PASSWORD: ${{ secrets.ONCE_UAE_PASSWORD }}
 
           # --- Zoho Analytics READ credentials (need ZohoAnalytics.data.read) ---
           # These are the *_ANALYTICS vars that read the "Zenduit Devices" and
